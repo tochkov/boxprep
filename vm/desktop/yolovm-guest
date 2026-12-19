@@ -1,0 +1,377 @@
+#!/bin/bash
+# yolovm-guest runs inside a yolovm. The host's `yolovm` installs it and calls
+# it over `incus exec`; it also works from a shell inside the VM.
+#
+#   yolovm-guest provision [ROLE]   install and configure; safe to run again
+#   yolovm-guest auth [--no-tailscale] [--no-gh] [--no-claude] [--no-chatgpt]
+#                                   sign in to Tailscale, GitHub, Claude and ChatGPT (dev role) where missing;
+#                                   enable ChatGPT remote access and print a pairing code; set the desktop password;
+#                                   the host command restarts the VM afterwards
+#   yolovm-guest desktop            print the remote desktop login, setting its password the first time
+#   yolovm-guest status             check apps, boot services, logins, settings, network
+#   yolovm-guest poweroff           close desktop apps cleanly, then power off
+#
+set -euo pipefail
+[ "$(id -u)" = 0 ] || exec sudo -- "$0" "$@"
+
+HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+U=ubuntu; H=/home/$U; PROJ=$H/proj
+ROLE_FILE=/etc/yolovm/role
+CHATGPT_CODEX=/usr/lib/chatgpt/resources/codex
+TAG=tag:yolovm
+export DEBIAN_FRONTEND=noninteractive
+APT="apt-get -q -o DPkg::Lock::Timeout=300" # wait out first-boot unattended upgrades
+
+say() { printf '\n== %s\n' "$*"; }
+as_user() { runuser -u $U -- env HOME=$H XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus PATH=$H/.local/bin:/usr/local/bin:/usr/bin:/bin "$@"; }
+chatgpt_codex() { as_user env CODEX_HOME="$H/.codex" "$CHATGPT_CODEX" "$@"; }
+user_dir() { as_user install -d "$@"; } # as ubuntu, so every new path component is theirs
+user_file() { install -o $U -g $U -m 0644 "$1" "$2"; }
+user_unit() { systemctl --user -M $U@ "$@"; }
+merge_json() { # merge_json FILE JSON: keys from JSON win, everything else is kept
+  as_user python3 - "$1" "$2" <<'PY'
+import json, os, sys
+path, patch = sys.argv[1], json.loads(sys.argv[2])
+data = json.load(open(path)) if os.path.exists(path) else {}
+def merge(a, b):
+    for k, v in b.items():
+        a[k] = merge(a[k], v) if isinstance(v, dict) and isinstance(a.get(k), dict) else v
+    return a
+with open(path, 'w') as f:
+    json.dump(merge(data, patch), f, indent=2); f.write('\n')
+PY
+}
+
+# ---------------------------------------------------------------- provision
+provision_base() {
+  say "Base: system"
+  install -d /etc/dconf/profile /etc/dconf/db/local.d
+  printf 'user-db:user\nsystem-db:local\n' > /etc/dconf/profile/user
+  install -m 0644 "$HERE/base/gnome.dconf" /etc/dconf/db/local.d/00-yolovm
+  dconf update
+  $APT update
+  $APT install -y curl ca-certificates
+
+  say "Base: Tailscale"
+  command -v tailscale >/dev/null || curl -fsSL https://tailscale.com/install.sh | sh
+  systemctl enable --now tailscaled
+
+  say "Base: project directory"
+  user_dir "$H/.local/bin" "$PROJ" "$H/.codex" "$H/.claude" "$H/.config/gnome-initial-setup"
+  # Skip GNOME's first-login and post-upgrade wizards.
+  local os; os=$(. /etc/os-release && echo "$VERSION_ID")
+  echo yes > "$H/.config/gnome-initial-setup-done"
+  : > "$H/.config/gnome-initial-setup/upgrade-$os-done"
+  chown $U:$U "$H/.config/gnome-initial-setup-done" "$H/.config/gnome-initial-setup/upgrade-$os-done"
+
+  say "Base: keyring without a password"
+  # With automatic login nothing can unlock a keyring, so the first app needing
+  # one would ask for a password. An unencrypted keyring opens silently instead.
+  local kr=$H/.local/share/keyrings
+  if ! ls "$kr"/*.keyring >/dev/null 2>&1; then
+    user_dir -m 0700 "$kr"
+    printf '[keyring]\ndisplay-name=Default keyring\nctime=0\nmtime=0\nlock-on-idle=false\nlock-after=false\n' > "$kr/Default_keyring.keyring"
+    echo Default_keyring > "$kr/default"
+    chown $U:$U "$kr/Default_keyring.keyring" "$kr/default" && chmod 0600 "$kr/Default_keyring.keyring" "$kr/default"
+  fi
+
+  say "Base: remote desktop"
+  # GNOME's built-in Desktop Sharing mirrors the live session over RDP. It needs
+  # a TLS certificate, allows viewing only by default, and `enable` also starts
+  # its service with every session. `desktop` sets the password once the keyring
+  # is loaded, after the first restart.
+  local tls=$H/.local/share/gnome-remote-desktop
+  user_dir "$tls"
+  [ -s "$tls/rdp-tls.key" ] || as_user openssl req -x509 -newkey rsa:2048 -noenc -days 3650 -subj "/CN=$(hostname)" -keyout "$tls/rdp-tls.key" -out "$tls/rdp-tls.crt" 2>/dev/null
+  chmod 0600 "$tls/rdp-tls.key"
+  as_user grdctl rdp set-tls-cert "$tls/rdp-tls.crt" 2>/dev/null # grdctl complains about the setting it is about to fill
+  as_user grdctl rdp set-tls-key "$tls/rdp-tls.key" 2>/dev/null
+  as_user grdctl rdp disable-view-only
+  as_user grdctl rdp enable
+
+  say "Boxprep: agents, tools and shared instructions"
+  install_apps
+  [ -e "$H/.local/bin/codex" ] || as_user ln -s "$CHATGPT_CODEX" "$H/.local/bin/codex"
+  as_user boxprep setup /etc/yolovm/recipe.json
+
+  say "Base: Claude Code with Claude Remote Control at boot"
+  merge_json "$H/.claude/settings.json" "$(cat "$HERE/base/claude-settings.json")"
+  # Pre-answer the first-run dialogs, so only `claude auth login` remains, and enable
+  # Claude in Chrome by default; the Remote Control unit's variable covers headless sessions.
+  merge_json "$H/.claude.json" "{\"hasCompletedOnboarding\": true, \"remoteDialogSeen\": true,
+    \"claudeInChromeDefaultEnabled\": true, \"hasCompletedClaudeInChromeOnboarding\": true,
+    \"projects\": {\"$PROJ\": {\"hasTrustDialogAccepted\": true}}}"
+  user_dir "$H/.config/systemd/user/graphical-session.target.wants"
+  user_file "$HERE/base/claude-remote-control.service" "$H/.config/systemd/user/claude-remote-control.service"
+  ln -sfn ../claude-remote-control.service "$H/.config/systemd/user/graphical-session.target.wants/claude-remote-control.service"
+  chown -h $U:$U "$H/.config/systemd/user/graphical-session.target.wants/claude-remote-control.service"
+}
+
+install_apps() {
+  say "Role dev: ChatGPT app and Chrome"
+  deb() { dpkg -s "$1" >/dev/null 2>&1 || { curl -fL "$2" -o "/var/tmp/$1.deb" && $APT install -y "/var/tmp/$1.deb" && rm "/var/tmp/$1.deb"; }; }
+  deb chatgpt https://persistent.oaistatic.com/codex-app-prod/linux/deb/latest/chatgpt_amd64.deb
+  deb google-chrome-stable https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+  install -d /etc/opt/chrome/policies/managed
+  for f in "$HERE"/roles/dev/chrome-*.json; do install -m 0644 "$f" "/etc/opt/chrome/policies/managed/yolovm-${f##*/chrome-}"; done
+  as_user xdg-mime default google-chrome.desktop x-scheme-handler/http x-scheme-handler/https text/html application/xhtml+xml
+  user_dir -m 0700 "$H/.config/google-chrome" # Chrome's first-run marker: no terms dialog, no welcome page
+  touch "$H/.config/google-chrome/First Run" && chown $U:$U "$H/.config/google-chrome/First Run"
+  user_dir "$H/.config/autostart"
+  user_file "$HERE/roles/dev/chatgpt.desktop" "$H/.config/autostart/chatgpt.desktop"
+  user_file "$HERE/roles/dev/google-chrome.desktop" "$H/.config/autostart/google-chrome.desktop"
+  # Codex: set our top-level keys, keep the tables the ChatGPT app adds.
+  as_user python3 - "$H/.codex/config.toml" "$HERE/roles/dev/codex-config.toml" <<'PY'
+import os, re, sys
+path, want = sys.argv[1], open(sys.argv[2]).read()
+text = open(path).read() if os.path.exists(path) else ''
+m = re.search(r'^\[', text, re.M)
+head, tables = (text[:m.start()], text[m.start():]) if m else (text, '')
+for key in re.findall(r'^(\w+)\s*=', want, re.M):
+    head = re.sub(rf'^{key}\s*=.*\n?', '', head, flags=re.M)
+open(path, 'w').write(want + head.strip('\n') + ('\n' if head.strip('\n') else '') + ('\n' + tables if tables else ''))
+PY
+}
+
+provision() {
+  local role=${1:-$(cat $ROLE_FILE 2>/dev/null || echo dev)}
+  [ "$role" = dev ] || { echo "unknown role: $role" >&2; exit 1; }
+  id $U >/dev/null # the image provides ubuntu with passwordless sudo and desktop autologin
+  install -d /etc/yolovm && echo "$role" > $ROLE_FILE && echo "${YOLOVM_VERSION:-unknown}" > /etc/yolovm/version
+  provision_base
+  ln -sfn "$HERE/yolovm-guest" /usr/local/bin/yolovm-guest
+  say "Provisioned role '$role'"
+}
+
+# --------------------------------------------------------------------- auth
+auth() { # each --no-SERVICE option skips that service's setup
+  local tailscale=1 gh=1 claude=1 chatgpt=1 role a
+  for a in "$@"; do case $a in
+    --no-tailscale) tailscale=0 ;;
+    --no-gh) gh=0 ;;
+    --no-claude) claude=0 ;;
+    --no-chatgpt) chatgpt=0 ;;
+    *) echo "unknown option: $a" >&2; exit 1 ;;
+  esac; done
+  # `if`, not `||`: bash suspends errexit inside a function called from a || list
+  if [ $tailscale = 1 ]; then auth_tailscale; fi
+  if [ $gh = 1 ]; then auth_github; fi
+  if [ $claude = 1 ]; then auth_claude; fi
+  role=$(cat $ROLE_FILE 2>/dev/null || echo none)
+  if [ $chatgpt = 1 ] && [ "$role" = dev ]; then auth_chatgpt; fi
+  printf '%s\n' "$@" > /etc/yolovm/skipped-logins
+  say "Remote desktop"
+  desktop
+}
+auth_tailscale() {
+  say "Tailscale"
+  if tailscale_tagged >/dev/null 2>&1; then tailscale set --ssh
+  else tailscale up --ssh --advertise-tags=$TAG; fi
+  if ! tailscale_tagged >/dev/null 2>&1; then
+    echo "Tailscale must be connected with $TAG. Check the tag and its permissions in Tailscale → Machines / Access controls, then rerun auth." >&2
+    return 1
+  fi
+  echo "connected with $TAG; SSH enabled"
+}
+auth_github() {
+  say "GitHub"
+  if as_user gh auth status >/dev/null 2>&1; then echo "already signed in as $(as_user gh api user --jq .login)"
+  else
+    as_user env GH_PROMPT_DISABLED=1 GH_BROWSER=echo gh auth login -h github.com -w -p https
+    as_user gh auth setup-git
+  fi
+  local login id; login=$(as_user gh api user --jq .login); id=$(as_user gh api user --jq .id)
+  as_user git config --global user.name "$login"
+  as_user git config --global user.email "$id+$login@users.noreply.github.com" # GitHub's address for the account, so commits count as its own
+}
+auth_claude() {
+  say "Claude"
+  if claude_signed_in; then echo "already signed in"
+  else as_user claude auth login; fi
+}
+auth_chatgpt() {
+  say "ChatGPT"
+  if [ ! -x "$CHATGPT_CODEX" ]; then
+    echo "ChatGPT's bundled Codex is missing. Run yolovm provision NAME from the host, then rerun auth." >&2
+    return 1
+  fi
+  if chatgpt_signed_in; then echo "already signed in"
+  else
+    chatgpt_codex login --device-auth
+    if ! chatgpt_signed_in; then
+      echo "ChatGPT sign-in was not saved for $U. Rerun auth." >&2
+      return 1
+    fi
+  fi
+  say "ChatGPT remote access"
+  # Close the app before changing Allow; the normal auth reboot starts it again.
+  local pid
+  for pid in $(pgrep -u $U -x ChatGPT || true); do
+    grep -qz -- '--type=' "/proc/$pid/cmdline" 2>/dev/null && continue
+    kill -TERM "$pid" 2>/dev/null || true
+    timeout 20 tail --pid="$pid" -f /dev/null
+  done
+  as_user python3 - "$H/.codex/sqlite" <<'PY'
+import pathlib, sqlite3, sys, time
+dbs = [p for p in pathlib.Path(sys.argv[1]).glob('codex*.db') if p.is_file()]
+if len(dbs) != 1:
+    sys.exit('Expected one ChatGPT settings database. Start the app once, then rerun auth.')
+with sqlite3.connect(dbs[0].as_uri() + '?mode=rw', uri=True) as db:
+    db.execute('''INSERT INTO local_app_server_feature_enablement (feature_name, enabled, updated_at)
+                  VALUES ('remote_control', 1, ?)
+                  ON CONFLICT(feature_name) DO UPDATE SET enabled=1, updated_at=excluded.updated_at''',
+               (int(time.time() * 1000),))
+PY
+  echo "After the VM restarts, enter the pairing code below in ChatGPT on the controlling device."
+  as_user env CODEX_HOME="$H/.codex" bash -s -- "$CHATGPT_CODEX" <<'SH'
+set -e
+"$1" app-server --remote-control --listen unix:// </dev/null >/dev/null &
+server=$!
+trap 'kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+# Enrollment may take a moment after the server starts.
+for i in {1..30}; do
+  sleep 1
+  kill -0 "$server" || exit 1
+  if "$1" remote-control pair; then exit 0; fi
+done
+exit 1
+SH
+}
+
+# ------------------------------------------------------------------ desktop
+rdp_password() { as_user grdctl status --show-credentials 2>/dev/null | sed -n 's/^\s*Password: //p' | grep -v '^(null)$' || true; }
+desktop() { # the remote desktop login; sets a random password the first time
+  local password; password=$(rdp_password)
+  if [ -z "$password" ]; then
+    as_user grdctl rdp set-credentials $U "$(openssl rand -hex 6)"
+    password=$(rdp_password)
+  fi
+  echo "Remote desktop: connect an RDP client, such as Windows App, to $(hostname)"
+  printf '  user      %s\n  password  %s\n' $U "$password"
+}
+
+# ----------------------------------------------------------------- poweroff
+poweroff() { # signal each desktop app's main process only, so browsers close cleanly, then power off
+  local pid _ live main=()
+  for pid in $(ps -u $U -o pid=); do
+    grep -q '/app-.*\.scope$' "/proc/$pid/cgroup" 2>/dev/null || continue # launched by the desktop session
+    grep -qz -- '--type=' "/proc/$pid/cmdline" 2>/dev/null && continue    # browser helper: its parent closes it
+    main+=("$pid")
+  done
+  [ ${#main[@]} -gt 0 ] && kill -TERM "${main[@]}" 2>/dev/null
+  for _ in {1..20}; do
+    live=0; for pid in "${main[@]}"; do [ -d "/proc/$pid" ] && live=1; done
+    [ $live = 0 ] && break; sleep 1
+  done
+  systemctl poweroff -i
+}
+
+# ------------------------------------------------------------------- status
+wait_online_disabled() { ! systemctl is-enabled -q systemd-networkd-wait-online.service; }
+claude_bypasses() { python3 -c "import json;assert json.load(open('$H/.claude/settings.json'))['permissions']['defaultMode']=='bypassPermissions'"; }
+claude_dialogs_answered() { python3 -c "import json;d=json.load(open('$H/.claude.json'));assert d['hasCompletedOnboarding'] and d['remoteDialogSeen'] and d['projects']['$PROJ']['hasTrustDialogAccepted']"; }
+claude_chrome_default() { python3 -c "import json;d=json.load(open('$H/.claude.json'));assert d['claudeInChromeDefaultEnabled'] and d['hasCompletedClaudeInChromeOnboarding']"; }
+claude_signed_in() { as_user claude auth status 2>/dev/null | grep '"loggedIn": true' >/dev/null; }
+chatgpt_signed_in() { chatgpt_codex login status 2>&1 | grep -x 'Logged in using ChatGPT' >/dev/null; }
+tailscale_tagged() { tailscale status --json | python3 -c "import json,sys;s=json.load(sys.stdin);assert s['BackendState']=='Running' and '$TAG' in (s['Self'].get('Tags') or [])"; }
+online_user_peer() { tailscale status --json 2>/dev/null | python3 -c "import json,sys;print(next((p['TailscaleIPs'][0]+' '+p['HostName'] for p in (json.load(sys.stdin).get('Peer') or {}).values() if p.get('Online') and not p.get('Tags')),''))" 2>/dev/null; }
+keyring_opens() { as_user gdbus call --session --dest org.freedesktop.secrets --object-path /org/freedesktop/secrets --method org.freedesktop.Secret.Service.Unlock "['/org/freedesktop/secrets/collection/Default_5fkeyring']" | grep "objectpath '/')" >/dev/null; } # unlocks with no prompt
+rdp_listening() { ss -Hltn 'sport = :3389' | grep . >/dev/null; }
+rdp_controls() { [ "$(as_user gsettings get org.gnome.desktop.remote-desktop.rdp view-only)" = false ]; }
+crashes_since_boot() { find /var/crash -name '*.crash' -newer /proc/1 2>/dev/null | sed 's|.*/_||; s|\.[0-9]*\.crash$||; s|_|/|g' | tr '\n' ' '; }
+check_no_ping_reply() {
+  local label=$1 address=$2 result=0; N=$((N+1))
+  if [ -z "$address" ]; then bad "$label: no address to probe"; return; fi
+  ping -c1 -W2 "$address" >/dev/null 2>&1 || result=$?
+  case $result in
+    0) bad "$label ($address): answered ping; expected no reply" ;;
+    1) ok "$label ($address): no ping reply, as expected" ;;
+    *) bad "$label ($address): ping could not complete (exit $result)" ;;
+  esac
+}
+chrome_is_default() { [ "$(as_user xdg-settings get default-web-browser 2>/dev/null)" = google-chrome.desktop ]; }
+codex_full_access() { grep -qx 'approval_policy = "never"' $H/.codex/config.toml && grep -qx 'sandbox_mode = "danger-full-access"' $H/.codex/config.toml; }
+
+ok() { printf '  ok   %s\n' "$*"; }
+bad() { printf '  !!   %s\n' "$*"; FAIL=$((FAIL+1)); }
+skip() { printf '  --   %s (skipped)\n' "$*"; N=$((N+1)); SKIP=$((SKIP+1)); }
+check() { local msg=$1; shift; N=$((N+1)); if "$@" >/dev/null 2>&1; then ok "$msg"; else bad "$msg"; fi; }
+section() { printf '\n%s\n' "$*"; }
+role_checks() { declare -F "status_${ROLE}_$1" >/dev/null && "status_${ROLE}_$1"; return 0; } # a role adds checks per section
+
+login_check() {
+  local key=$1; shift
+  if grep -Fqx -- "--no-$key" /etc/yolovm/skipped-logins 2>/dev/null; then skip "$1"; else check "$@"; fi
+}
+
+status() {
+  ROLE=$(cat $ROLE_FILE 2>/dev/null || echo none); N=0; FAIL=0; SKIP=0
+  echo "$(hostname) · role $ROLE · provisioned by yolovm $(cat /etc/yolovm/version 2>/dev/null || echo unknown)"
+  section "Apps"
+  for c in git gh tailscale; do check "$c installed" command -v $c; done
+  check "claude installed" test -x $H/.local/bin/claude
+  role_checks apps
+  section "Boot"
+  check "networkd wait-online disabled" wait_online_disabled
+  check "keyring opens without a password prompt" keyring_opens
+  login_check claude "claude remote control running" user_unit is-active claude-remote-control.service
+  check "remote desktop listening on port 3389" rdp_listening
+  role_checks boot
+  local crashes; crashes=$(crashes_since_boot); N=$((N+1))
+  if [ -z "$crashes" ]; then ok "no app crashes since boot"; else bad "app crashes since boot, see /var/crash: $crashes"; fi
+  section "Sign-in"
+  login_check tailscale "tailscale connected with $TAG" tailscale_tagged
+  login_check gh "github signed in" as_user gh auth status
+  login_check claude "claude signed in" claude_signed_in
+  role_checks signin
+  check "remote desktop password set" test -n "$(rdp_password)"
+  section "Settings"
+  check "agent instructions present" test -s $H/.claude/CLAUDE.md -a -s $H/.codex/AGENTS.md
+  check "claude permissions bypassed" claude_bypasses
+  check "claude first-run dialogs pre-answered" claude_dialogs_answered
+  check "claude in chrome enabled by default" claude_chrome_default
+  check "remote desktop allows control" rdp_controls
+  role_checks settings
+  section "Network"
+  echo "  Ping results alone do not verify firewall isolation."
+  local gw peer; gw=$(ip -4 route show default | awk '{print $3; exit}') || gw=
+  check "internet responds to ping (1.1.1.1)" ping -c1 -W3 1.1.1.1
+  check_no_ping_reply "host gateway" "$gw"
+  if grep -Fqx -- --no-tailscale /etc/yolovm/skipped-logins 2>/dev/null; then skip "tailnet"
+  elif ! peer=$(online_user_peer); then
+    N=$((N+1)); bad "tailnet peer: could not read Tailscale status"
+  elif [ -n "$peer" ]; then check_no_ping_reply "tailnet peer ${peer#* }" "${peer%% *}"
+  else skip "tailnet peer: no online user device to probe"; fi
+  echo
+  echo "$N checks: $((N-FAIL-SKIP)) passed, $FAIL failed, $SKIP skipped"
+  [ "$FAIL" = 0 ]
+}
+
+status_dev_apps() {
+  check "chatgpt installed" dpkg -s chatgpt
+  check "chatgpt bundled codex installed" test -x "$CHATGPT_CODEX"
+  check "chrome installed" dpkg -s google-chrome-stable
+}
+status_dev_boot() {
+  check "chatgpt running" pgrep -u $U -x ChatGPT
+  check "chrome running" pgrep -u $U -x chrome
+}
+status_dev_signin() {
+  login_check chatgpt "chatgpt signed in" chatgpt_signed_in
+}
+status_dev_settings() {
+  check "chrome policies installed" test -f /etc/opt/chrome/policies/managed/yolovm-extensions.json -a -f /etc/opt/chrome/policies/managed/yolovm-settings.json
+  check "chrome is the default browser" chrome_is_default
+  check "codex approval never, full access" codex_full_access
+}
+
+case ${1:-} in
+  provision) provision "${2:-}" ;;
+  auth) shift; auth "$@" ;;
+  desktop) desktop ;;
+  status) status ;;
+  poweroff) poweroff ;;
+  *) sed -n '2,/^set /{/^set /!p}' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac

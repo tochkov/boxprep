@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+.ruff_cache/
+.env
+.env.*
+/boxprep.html
+/recipe.json
+/node_modules/
+/.test-browser/

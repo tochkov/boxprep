@@ -1,0 +1,26 @@
+name: Check
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tests -b
+      - run: shellcheck -S warning remote/manage vm/init vm/desktop/yolovm-guest
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Test recipe builder in Chromium
+        run: |
+          npm install --prefix .test-browser --no-save playwright@1.65.1
+          .test-browser/node_modules/.bin/playwright install --with-deps chromium
+          NODE_PATH="$PWD/.test-browser/node_modules" node tests/wizard.cjs

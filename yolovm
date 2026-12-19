@@ -1,0 +1,457 @@
+#!/usr/bin/env python3
+"""YOLO VM · manage Ubuntu virtual machines prepared with Boxprep."""
+
+import argparse
+import io
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+sys.dont_write_bytecode = True
+from lib import recipes, wizard  # noqa: E402
+
+VERSION = "0.7.0-dev"
+PROFILE = "yolovm-dev"
+IMAGE = "yolovm-desktop"
+BUNDLE = "/usr/local/lib/boxprep"
+DESKTOP = BUNDLE + "/vm/desktop/yolovm-guest"
+LEGACY = "/usr/local/lib/yolovm/yolovm-guest"
+RECIPE = "/etc/yolovm/recipe.json"
+
+
+def incus(*args, **kwargs):
+    return subprocess.run(["incus", *args], check=True, **kwargs)
+
+
+def output(*args):
+    return incus(*args, stdout=subprocess.PIPE, text=True).stdout.strip()
+
+
+def exists(*args):
+    return (
+        subprocess.run(
+            ["incus", *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20
+        ).returncode
+        == 0
+    )
+
+
+def inventory():
+    return {
+        vm["name"]: vm
+        for vm in json.loads(output("list", "--format=json"))
+        if vm["type"] == "virtual-machine" and PROFILE in vm["profiles"]
+    }
+
+
+def name(value):
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}", value):
+        raise argparse.ArgumentTypeError(
+            "Use a local name without spaces, slashes or remote prefixes."
+        )
+    return value
+
+
+def size(value):
+    if int(value) < 1:
+        raise argparse.ArgumentTypeError("Use a positive integer.")
+    return int(value)
+
+
+def parser():
+    cli = argparse.ArgumentParser(description=__doc__, prog="yolovm")
+    cli.add_argument("--version", action="version", version="%(prog)s " + VERSION)
+    commands = cli.add_subparsers(dest="action", metavar="COMMAND")
+    host = commands.add_parser("host", help="prepare this computer with 'host init'")
+    host.add_argument("init", choices=["init"])
+    host.add_argument("--keep-awake", action="store_true")
+    host.add_argument("--lock-after", type=int, metavar="MIN")
+    commands.add_parser("ls", help="list YOLO VMs")
+    commands.add_parser("version", help="show the version")
+    for action, help_text in {
+        "create": "create a VM and apply a Boxprep recipe",
+        "provision": "repeat setup or apply a new recipe",
+        "start": "boot a VM",
+        "stop": "shut down a VM",
+        "restart": "restart a VM",
+        "doctor": "check this host or a named VM",
+        "auth": "sign in inside the VM",
+        "sh": "open a shell or run a command as ubuntu",
+        "desktop": "open the local console or show configured RDP access",
+        "snapshot": "take a disk snapshot",
+        "snapshots": "list snapshots",
+        "restore": "roll a stopped VM back to a snapshot",
+        "delete": "remove a VM and all its snapshots",
+    }.items():
+        sub = commands.add_parser(action, help=help_text)
+        sub.add_argument("name", type=name, nargs="?" if action == "doctor" else None)
+        if action in ("create", "provision"):
+            choices = sub.add_mutually_exclusive_group()
+            choices.add_argument("--recipe", help="Boxprep preset or JSON file")
+        if action == "create":
+            choices.add_argument(
+                "--wizard", action="store_true", help="choose software in a browser"
+            )
+            choices.add_argument(
+                "--desktop",
+                action="store_true",
+                help="opt in to full-access desktop apps, remote control and Tailscale",
+            )
+            choices.add_argument("--role", choices=["dev"], help=argparse.SUPPRESS)
+            sub.add_argument("--cpu", type=size, default=4)
+            sub.add_argument("--mem", type=size, default=8, help="GiB of RAM")
+            sub.add_argument("--disk", type=size, default=50, help="GiB of disk space")
+        if action in ("restart", "stop"):
+            sub.add_argument("--force", action="store_true")
+        if action in ("snapshot", "restore"):
+            sub.add_argument("snapshot", type=name, nargs="?" if action == "snapshot" else None)
+        if action in ("delete", "restore"):
+            sub.add_argument("--yes", action="store_true", help="confirm loss of current data")
+        if action == "sh":
+            sub.add_argument("cmd", nargs=argparse.REMAINDER)
+        if action == "auth":
+            for service in ("gh", "claude", "chatgpt", "tailscale"):
+                sub.add_argument(
+                    "--no-" + service,
+                    action="append_const",
+                    const="--no-" + service,
+                    dest="skip",
+                    default=[],
+                    help="skip this desktop login",
+                )
+    return cli
+
+
+def wait_ready(vm, first_boot=False):
+    for _ in range(100):
+        if first_boot and exists("exec", vm, "--", "systemctl", "is-active", "NetworkManager"):
+            # The Incus desktop image uses NetworkManager. No NIC belongs to networkd.
+            incus(
+                "exec",
+                vm,
+                "--",
+                "systemctl",
+                "disable",
+                "--now",
+                "systemd-networkd-wait-online.service",
+            )
+            first_boot = False
+        if exists(
+            "exec",
+            vm,
+            "--",
+            "systemctl",
+            "--user",
+            "-M",
+            "ubuntu@",
+            "is-active",
+            "graphical-session.target",
+        ):
+            return
+        time.sleep(3)
+    raise ValueError(f"{vm} is still starting. Inspect it with incus info {vm}.")
+
+
+def first_boot(vm):
+    wait_ready(vm, first_boot=True)
+    try:
+        incus("exec", vm, "--", "cloud-init", "status", "--wait", timeout=300)
+    except subprocess.CalledProcessError as error:
+        # Incus supplies the image and account. This image probes for LXD too.
+        if error.returncode != 2:
+            raise
+        state = subprocess.run(
+            ["incus", "exec", vm, "--", "cloud-init", "status", "--format", "json"],
+            capture_output=True,
+            check=False,
+        )
+        report = json.loads(state.stdout)
+        warnings = report.get("recoverable_errors", {})
+        expected = {"/dev/lxd/sock does not exist.", "Used fallback datasource"}
+        if (
+            report.get("status") != "done"
+            or report.get("errors")
+            or set(warnings) != {"WARNING"}
+            or not set(warnings["WARNING"]) <= expected
+        ):
+            raise ValueError(f"Check cloud-init status --long in {vm}.") from error
+
+
+def stop(vm, mode, force=False):
+    if force:
+        incus("stop", vm, "--force")
+        return
+    shutdown = ["systemctl", "poweroff", "-i"]
+    if mode in ("desktop", "legacy"):
+        guest = DESKTOP if mode == "desktop" else LEGACY
+        if exists("exec", vm, "--", "test", "-x", guest):
+            shutdown = [guest, "poweroff"]
+    # A guest can disconnect before Incus receives the exit code. Check its state below.
+    try:
+        incus("exec", vm, "--", *shutdown, timeout=45)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        if output("list", "^" + vm + "$", "-c", "s", "-f", "csv") == "RUNNING":
+            incus("stop", vm, "--timeout", "120")
+            return
+    for _ in range(60):
+        if output("list", "^" + vm + "$", "-c", "s", "-f", "csv") == "STOPPED":
+            return
+        time.sleep(2)
+    raise ValueError(f"{vm} did not stop. Use --force only to cut power.")
+
+
+def as_ubuntu(vm, *cmd):
+    incus(
+        "exec",
+        vm,
+        "--cwd",
+        "/home/ubuntu",
+        "--",
+        "runuser",
+        "-u",
+        "ubuntu",
+        "--",
+        "env",
+        "HOME=/home/ubuntu",
+        "PATH=/home/ubuntu/.local/bin:/usr/local/bin:/usr/bin:/bin",
+        *cmd,
+    )
+
+
+def upload(vm, desktop):
+    # Explicit file list keeps local recipes, logs and .git out of the guest.
+    bundle = io.BytesIO()
+    parts = ["boxprep", "lib", "web", "recipes/catalog.json", "remote"]
+    if desktop:
+        parts.append("vm/desktop")
+    with tarfile.open(fileobj=bundle, mode="w") as archive:
+        for part in parts:
+            path = ROOT / part
+            for file in path.rglob("*") if path.is_dir() else [path]:
+                if file.is_file() and not file.is_symlink() and file.suffix != ".pyc":
+                    archive.add(file, arcname=str(file.relative_to(ROOT)))
+    incus(
+        "exec",
+        vm,
+        "-T",
+        "--",
+        "sh",
+        "-ec",
+        f"mkdir -p {BUNDLE} /etc/yolovm && tar --no-same-owner -xf - -C {BUNDLE} && "
+        f"ln -sfn {BUNDLE}/boxprep /usr/local/bin/boxprep",
+        input=bundle.getvalue(),
+    )
+
+
+def provision(vm, recipe, desktop):
+    print(f"Preparing {vm} with Boxprep", flush=True)
+    upload(vm, desktop)
+    if recipe:
+        incus(
+            "exec",
+            vm,
+            "-T",
+            "--",
+            "sh",
+            "-ec",
+            f"cat > {RECIPE}.tmp && chown root:ubuntu {RECIPE}.tmp && chmod 640 {RECIPE}.tmp && "
+            f"mv {RECIPE}.tmp {RECIPE}",
+            input=json.dumps(recipe).encode(),
+        )
+    if desktop:
+        incus("exec", vm, "--env", "YOLOVM_VERSION=" + VERSION, "--", DESKTOP, "provision", "dev")
+    else:
+        as_ubuntu(vm, "boxprep", "setup", RECIPE)
+
+
+def network_ready():
+    if not exists("network", "show", "yolovmbr0") or not exists("profile", "show", PROFILE):
+        return False
+    nic = json.loads(output("query", "/1.0/profiles/" + PROFILE))["devices"].get("eth0", {})
+    if nic.get("network") != "yolovmbr0" or nic.get("security.port_isolation") != "true":
+        return False
+    if "yolovm-internet" not in output("network", "get", "yolovmbr0", "security.acls").split(","):
+        return False
+    actual = json.loads(output("query", "/1.0/network-acls/yolovm-internet"))
+    expected = json.loads((ROOT / "vm/host/network-acl.json").read_text())
+    return actual["egress"] == expected["egress"]
+
+
+def host_checks():
+    checks = {
+        "KVM": Path("/dev/kvm").exists(),
+        "Incus": bool(shutil.which("incus")) and exists("info"),
+        "storage": exists("storage", "show", "yolovm-storage"),
+        "profile": exists("profile", "show", PROFILE),
+        "image": exists("image", "info", IMAGE),
+        "bridge, port isolation and egress rules": network_ready(),
+    }
+    for key, passed in checks.items():
+        print(f"{'ok' if passed else '!!'}  {key}")
+    if not all(checks.values()):
+        raise ValueError("Check host requirements and run yolovm host init.")
+
+
+def confirm(args):
+    if args.yes:
+        return
+    action = (
+        f"restore {args.snapshot} and discard subsequent changes"
+        if args.action == "restore"
+        else "delete the VM and its snapshots"
+    )
+    if not sys.stdin.isatty() or input(f"Type {args.name} to {action}: ") != args.name:
+        raise ValueError(f"Cancelled. Pass --yes to {action}.")
+
+
+def main():
+    cli = parser()
+    args = cli.parse_args()
+    action = args.action
+    if not action:
+        return cli.print_help()
+    if action == "version":
+        return print("yolovm", VERSION)
+    if action == "host":
+        options = ["--keep-awake"] if args.keep_awake else []
+        if args.lock_after is not None:
+            if args.lock_after < 0:
+                cli.error("--lock-after requires zero or more minutes")
+            options.extend(["--lock-after", str(args.lock_after)])
+        subprocess.run(["bash", ROOT / "vm/init", *options], check=True)
+        return
+    if not shutil.which("incus"):
+        raise ValueError("Incus is missing. Prepare the host with yolovm host init.")
+    if action == "doctor" and not args.name:
+        return host_checks()
+    if action == "create":
+        desktop = args.desktop or args.role == "dev"
+        source = ROOT / "vm/desktop.json" if desktop else args.recipe or "coding"
+        recipe = None if args.wizard else recipes.load(source)
+        if (
+            args.cpu > os.cpu_count()
+            or args.mem > os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // 2**30
+        ):
+            cli.error("Requested CPU or memory exceeds this host.")
+        host_checks()
+        vm = args.name
+        if args.wizard:
+            recipe = wizard.choose(vm=vm)
+        incus(
+            "launch",
+            IMAGE,
+            vm,
+            "--vm",
+            "--profile",
+            PROFILE,
+            "-c",
+            f"limits.cpu={args.cpu}",
+            "-c",
+            f"limits.memory={args.mem}GiB",
+            "-c",
+            "user.boxprep.mode=" + ("desktop" if desktop else "recipe"),
+            "-d",
+            f"root,size={args.disk}GiB",
+            # Incus otherwise waits for YAML when a launcher leaves stdin open.
+            stdin=subprocess.DEVNULL,
+        )
+        first_boot(vm)
+        provision(vm, recipe, desktop)
+        if desktop:
+            stop(vm, "desktop")
+            incus("start", vm)
+            wait_ready(vm)
+        if recipe["agents"] or "gh" in recipe["tools"]:
+            print(f"Sign in with yolovm auth {vm}.")
+        print(f"Open a shell with yolovm sh {vm}.")
+        return
+    vms = inventory()
+    if action == "ls":
+        for key, entry in sorted(vms.items()):
+            print(key, entry["status"], entry["config"].get("user.boxprep.mode", "legacy"))
+        return
+    vm = args.name
+    if vm not in vms:
+        raise ValueError(f"{vm} is not a VM on the {PROFILE} profile. Try yolovm ls.")
+    mode = vms[vm]["config"].get("user.boxprep.mode", "legacy")
+    desktop = mode == "desktop"
+    if action == "snapshot":
+        incus("snapshot", "create", vm, *([args.snapshot] if args.snapshot else []))
+    elif action == "snapshots":
+        incus("snapshot", "list", vm)
+    elif action == "restore":
+        if vms[vm]["status"] != "Stopped":
+            raise ValueError(f"Stop the VM first with yolovm stop {vm}.")
+        confirm(args)
+        incus("snapshot", "restore", vm, args.snapshot)
+        print(f"Restored {vm}. Run yolovm start {vm} when ready.")
+    elif action == "delete":
+        confirm(args)
+        if mode != "recipe" and not exists("exec", vm, "--", "tailscale", "logout"):
+            print("Check Tailscale for a remaining device entry.")
+        incus("delete", vm, "--force")
+    elif action in ("stop", "restart", "start"):
+        if action != "start":
+            stop(vm, mode, args.force)
+        if action != "stop":
+            incus("start", vm)
+            wait_ready(vm)
+    elif action == "sh":
+        cmd = ["bash", "-l"]
+        if args.cmd:
+            cmd = ["bash", "-lc", args.cmd[0] if len(args.cmd) == 1 else shlex.join(args.cmd)]
+        as_ubuntu(vm, *cmd)
+    elif action == "provision":
+        if mode == "legacy":
+            raise ValueError(
+                "Use the previous CLI for legacy VMs. Create a new VM to try a recipe."
+            )
+        if args.recipe and desktop:
+            cli.error("A full desktop VM has a fixed recipe.")
+        source = ROOT / "vm/desktop.json" if desktop else args.recipe
+        if not source and not exists("exec", vm, "--", "test", "-s", RECIPE):
+            raise ValueError(f"Choose a recipe with yolovm provision {vm} --recipe NAME.")
+        provision(vm, recipes.load(source) if source else None, desktop)
+        if desktop:
+            print(f"Restart to apply desktop settings: yolovm restart {vm}")
+    elif action == "desktop":
+        if mode != "recipe":
+            incus("exec", vm, "--", DESKTOP if desktop else LEGACY, "desktop")
+        if os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY"):
+            incus("console", vm, "--type", "vga")
+        elif mode == "recipe":
+            print(f"Open the console on a graphical host, or use yolovm sh {vm}.")
+    elif action in ("auth", "doctor"):
+        if mode == "recipe":
+            if getattr(args, "skip", []):
+                cli.error(
+                    "Login flags apply only to full desktops. Use the VM's recipe to choose agents."
+                )
+            as_ubuntu(vm, "boxprep", action)
+        else:
+            guest = DESKTOP if desktop else LEGACY
+            if action == "auth":
+                incus("exec", vm, "-t", "--", guest, "auth", *args.skip)
+                stop(vm, mode)
+                incus("start", vm)
+                wait_ready(vm)
+            else:
+                incus("exec", vm, "--", guest, "status")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        sys.exit(error.returncode)
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        sys.exit(f"yolovm: {error}")

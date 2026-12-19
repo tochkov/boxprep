@@ -1,0 +1,55 @@
+#!/bin/bash
+set -euo pipefail
+HERE=$(dirname "$(readlink -f "$0")")
+IMAGE=images:ubuntu/26.04/desktop
+ALIAS=yolovm-desktop NET=yolovmbr0 ACL=yolovm-internet
+say() { printf '\n== %s\n' "$*"; }
+die() { echo "yolovm: $*" >&2; exit 1; }
+
+host_init() {
+  local awake=0 lock=; while [ $# -gt 0 ]; do case $1 in
+    --keep-awake) awake=1; shift ;;
+    --lock-after) lock=${2:-}; case $lock in ''|*[!0-9]*) die "--lock-after needs a number of minutes" ;; esac; shift 2 ;;
+    *) die "unknown option: $1" ;;
+  esac; done
+  say "Checks"
+  grep -qx VERSION_CODENAME=resolute /etc/os-release || die "yolovm needs Ubuntu 26.04; this host runs $(. /etc/os-release && echo "$PRETTY_NAME")"
+  [ -e /dev/kvm ] || die "/dev/kvm missing: enable AMD SVM or Intel VT-x in the firmware"
+  command -v curl >/dev/null || sudo apt install -y curl ca-certificates
+  say "Incus 7.0 LTS from Zabbly, with the desktop viewer"
+  if ! command -v incus >/dev/null; then
+    sudo install -d -m 0755 /etc/apt/keyrings
+    sudo curl -fsSL https://pkgs.zabbly.com/key.asc -o /etc/apt/keyrings/zabbly.asc
+    sudo install -m 0644 "$HERE/host/zabbly-incus.sources" /etc/apt/sources.list.d/zabbly-incus-lts-7.0.sources
+    sudo apt update && sudo apt install -y incus virt-viewer
+  fi
+  sudo systemctl enable --now incus.socket incus-startup.service
+  grep -qw incus-admin <<< "$(id -nG)" || { sudo usermod -aG incus-admin "$USER"; echo "Added $USER to incus-admin: log out and back in to use yolovm without sudo."; }
+  say "Storage, network, ACL and profile"
+  # `auto` chooses a new subnet each time; preserve an existing bridge address.
+  local address=auto networks; networks=$(sudo incus network list -c n -f csv)
+  if grep -qx "$NET" <<< "$networks"; then
+    address=$(sudo incus network get "$NET" ipv4.address)
+    [ -n "$address" ] || die "$NET has no IPv4 address; refusing to choose a new subnet"
+  fi
+  sed "s|ipv4.address: auto|ipv4.address: $address|" "$HERE/host/incus-preseed.yaml" | sudo incus admin init --preseed
+  if sudo incus network acl show $ACL >/dev/null 2>&1; then sudo incus network acl edit $ACL < "$HERE/host/network-acl.json"
+  else sudo incus network acl create $ACL < "$HERE/host/network-acl.json"; fi
+  sudo incus network set $NET security.acls=$ACL
+  say "Ubuntu desktop image, kept up to date in the local store"
+  sudo incus image info $ALIAS >/dev/null 2>&1 || sudo incus image copy $IMAGE local: --alias $ALIAS --auto-update
+  if [ $awake = 1 ]; then
+    say "Host power: never suspend, so the VMs keep running"
+    gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type 'nothing'
+  fi
+  if [ -n "$lock" ]; then
+    if [ "$lock" = 0 ]; then say "Host screen: never blank or lock"; else say "Host screen: blank and lock after $lock idle minutes"; fi
+    gsettings set org.gnome.desktop.session idle-delay $((lock * 60))
+    gsettings set org.gnome.desktop.lockdown disable-lock-screen false
+    gsettings set org.gnome.desktop.screensaver lock-enabled true
+    gsettings set org.gnome.desktop.screensaver lock-delay 0
+  fi
+  say "Host ready. After logging back in, run yolovm create NAME."
+}
+
+host_init "$@"
