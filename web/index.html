@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Boxprep · Recipe builder</title>
+<style>
+:root{color-scheme:light dark;--paper:#f8f8f5;--card:white;--ink:#1f2726;--sub:#5f6967;--line:#d9dedb;--green:#006451;--mint:#ebf7ee;--fg:#fff}
+@media(prefers-color-scheme:dark){:root{--paper:#141818;--card:#1b2120;--ink:#eef3ed;--sub:#afbcb6;--line:#38433f;--green:#87e8bc;--mint:#20382c;--fg:#142b21}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.45 system-ui,sans-serif}
+main{width:min(720px,92%);margin:0 auto 28px}
+header,footer,.row{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header{height:74px;border-bottom:1px solid var(--line);margin-bottom:26px}
+.brand{font-size:21px;font-weight:730;letter-spacing:-.8px;display:flex;align-items:center;gap:9px}
+svg{color:var(--green)}
+h1{font-size:clamp(24px,4vw,32px);letter-spacing:-1px;margin:6px 0}
+p,small{color:var(--sub);margin:4px 0;font-size:14px}
+small{display:block;font-size:12px}
+h2{font-size:15px;margin:24px 0 9px}
+button,input,textarea{font:inherit;color:inherit}
+button,label{cursor:pointer}
+button{border:1px solid var(--line);border-radius:9px;padding:9px 15px;background:var(--card);font-weight:550;font-size:14px}
+button:hover,.item:hover{border-color:var(--green)}
+button:focus-visible,input:focus-visible,textarea:focus-visible,summary:focus-visible{outline:3px solid var(--green);outline-offset:3px}
+button:disabled{opacity:.5;cursor:default}
+.primary{color:var(--fg);background:var(--green);border-color:transparent;padding-inline:22px}
+.list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
+#presets{grid-template-columns:repeat(3,minmax(0,1fr))}
+#skills{grid-template-columns:1fr}
+.item{display:flex;gap:12px;align-items:center;padding:11px 14px;border:1px solid var(--line);border-radius:10px;background:var(--card)}
+.item:has(:checked),button[aria-pressed=true]{border-color:var(--green);background:var(--mint)}
+.item b{font-size:14px;font-weight:600}
+input[type=checkbox]{margin:0;width:17px;height:17px;flex-shrink:0;accent-color:var(--green)}
+input[type=text],textarea,pre,.note{width:100%;border-radius:10px;background:var(--card);border:1px solid var(--line);padding:12px}
+textarea{display:block;min-height:110px;resize:vertical;font-size:14px}
+details{margin-top:20px}
+summary{cursor:pointer;font-weight:600;margin-bottom:8px;font-size:14px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:300px;overflow:auto;font-size:13px}
+footer{padding:15px 0;position:sticky;bottom:0;background:var(--paper);border-top:1px solid var(--line);margin-top:24px}
+#message{font-size:13px;overflow-wrap:anywhere}
+#message:empty{display:none}
+#message.error{color:light-dark(#a12219,#ffaba7)}
+.note{margin-top:18px}
+.note p{margin:8px 0;white-space:pre-wrap;overflow-wrap:anywhere}
+#step{font:600 11px/1.5 ui-monospace,monospace;text-transform:uppercase;letter-spacing:1.6px;color:var(--green)}
+[hidden]{display:none!important}
+@media(max-width:540px){.list{grid-template-columns:1fr}#presets button{padding:10px 5px;font-size:13px}.item{padding:10px 12px}.item small{margin:1px 0}footer{flex-wrap:wrap;gap:9px}#message{width:100%}.primary{padding-inline:13px}header{height:56px;margin-bottom:18px}}
+</style>
+</head>
+<body>
+<main>
+<header>
+ <div class="brand"><svg aria-hidden="true" width="28" height="28" viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linejoin="round"><path d="M14 2 25 8v12l-11 6-11-6V8Z M3 8l11 6 11-6M14 14v12M8.5 5l11 6"/></svg>Boxprep</div>
+ <input type="file" id="file" accept=".json,application/json" hidden>
+ <button id="load">Open recipe</button>
+</header>
+<div id="step"></div>
+<h1 tabindex="-1" id="title">Set up your box</h1>
+<section id="edit">
+ <p>Start with a recipe, then choose what you want to install.</p>
+ <h2>Recipe</h2><div class="list" id="presets"></div>
+ <h2>Agents</h2><div class="list" id="agents"></div>
+ <h2>Tools</h2><div class="list" id="tools"></div>
+ <h2>Skills</h2><div class="list" id="skills"></div>
+ <h2><label for="instructions">Shared instructions</label></h2>
+ <textarea id="instructions" maxlength="16000" placeholder="Use pnpm for JavaScript projects. Run tests before committing."></textarea>
+ <small>Optional. Applies to every selected agent. Leave out passwords and API keys.</small>
+</section>
+<section hidden id="review">
+ <p id="explain"></p>
+ <h2><label for="name">Recipe name</label></h2>
+ <input type="text" id="name" maxlength="80">
+ <div class="note" id="summary"></div>
+ <details><summary>View JSON</summary><pre id="json"></pre></details>
+ <p class="note" id="how"></p>
+</section>
+<footer>
+ <button hidden id="back">Back</button>
+ <div id="message" role="status"></div>
+ <button hidden id="save">Save JSON</button>
+ <button class="primary" id="next">Review →</button>
+</footer>
+</main>
+<script>
+const catalog = /*CATALOG*/null;
+const byId = id => document.getElementById(id);
+const groups = ["agents", "tools", "skills"];
+const offline = catalog.mode === "file";
+const preview = catalog.mode === "preview";
+const vm = catalog.mode.startsWith("vm/") ? catalog.mode.slice(3) : "";
+const next = byId("next");
+let reviewing = false;
+
+function el(tag, text) {
+  const item = document.createElement(tag);
+  item.textContent = text;
+  return item;
+}
+
+function read() {
+  const result = {name: byId("name").value.trim()};
+  for (const group of groups) {
+    result[group] = [...byId(group).querySelectorAll(":checked")].map(input => input.value);
+  }
+  result.instructions = byId("instructions").value;
+  return result;
+}
+
+function check(r) {
+  if (!r || typeof r !== "object" || Array.isArray(r)) throw Error("Select a JSON recipe.");
+  for (const key of Object.keys(r)) {
+    if (![...groups, "name", "instructions"].includes(key)) throw Error("Unknown field " + key);
+  }
+  for (const group of groups) {
+    if (!(group in r)) continue;
+    if (!Array.isArray(r[group]) || r[group].some(v => typeof v !== "string" || !Object.hasOwn(catalog[group], v)))
+      throw Error("Check the entries in " + group + ".");
+  }
+  if ("name" in r && (typeof r.name !== "string" || !r.name.trim() || r.name.length > 80 || /[\u0000-\u001f]/.test(r.name)))
+    throw Error("Give your recipe a short name.");
+  if ("instructions" in r && (typeof r.instructions !== "string" || r.instructions.length > 16000 ||
+      /\0|<!-- boxprep:(?:start|end) -->/.test(r.instructions))) throw Error("Check the shared instructions.");
+  if (!r.agents?.length && (r.skills?.length || r.instructions?.trim()))
+    throw Error("Select an agent to use skills or instructions.");
+  if (!r.agents?.length && !r.tools?.length) throw Error("Select an agent or tool.");
+}
+
+function update() {
+  const r = read();
+  let error;
+  try { check(reviewing ? r : {...r, name:"Custom"}); } catch (e) { error = e.message; }
+  let match;
+  for (const button of byId("presets").children) {
+    const preset = catalog.presets[button.value];
+    const same = groups.every(g => {
+      const items = preset[g] || [];
+      return items.length === r[g].length && items.every(id=>r[g].includes(id));
+    });
+    button.setAttribute("aria-pressed", same);
+    if (same) match = preset.name;
+  }
+  if (!reviewing && Object.values(catalog.presets).some(p => p.name === r.name)) {
+    byId("name").value = match || "Custom";
+  }
+  next.disabled = byId("save").disabled = !!error;
+  byId("json").textContent = JSON.stringify(r, null, 2) + "\n";
+  const count = groups.reduce((sum,g) => sum + r[g].length, 0);
+  byId("message").textContent = error || (reviewing ? "" : count + (count === 1 ? " item selected" : " items selected"));
+  byId("message").className = error ? "error" : "";
+}
+
+function show(review) {
+  reviewing = review;
+  byId("edit").hidden = review;
+  byId("review").hidden = byId("back").hidden = !review;
+  byId("save").hidden = offline || !review;
+  byId("step").textContent = review ? "02 / 02   ·   Review" : "01 / 02   ·   Choose";
+  byId("title").textContent = review ? "Review your recipe" : vm ? "Set up VM " + vm : "Set up your box";
+  next.textContent = !review ? "Review →" : offline ? "Download recipe" : preview ? "Preview in terminal" : vm ? "Create VM" : "Set up this box";
+  if (review) {
+    const r = read();
+    byId("explain").textContent = vm ? "Create " + vm + " with this recipe. Sign in after setup." : "Existing apps stay installed. Account sign-in happens separately.";
+    const summary = byId("summary");
+    summary.replaceChildren();
+    for (const g of groups) {
+      if (r[g].length) summary.append(el("b", g[0].toUpperCase()+g.slice(1)), el("p", r[g].map(id=>catalog[g][id][0]).join(" · ")));
+    }
+    if (r.instructions.trim()) summary.append(el("b","Shared instructions"),el("p",r.instructions.trim()));
+    byId("how").textContent = offline
+      ? "Run ./boxprep setup recipe.json on the target machine or ./yolovm create studio --recipe recipe.json on its host."
+      : vm ? "YOLO VM will start a new Ubuntu machine. Follow progress in your terminal."
+      : preview ? "Preview the plan in your terminal without making changes."
+      : "Return to the terminal for progress and any sudo prompts. Boxprep installs the selected software and saves your recipe.";
+  }
+  update();
+  window.scrollTo(0,0);
+}
+
+function select(r, imported=false) {
+  check(r);
+  byId("name").value = r.name || "Custom";
+  for (const group of groups) {
+    for (const input of byId(group).querySelectorAll("input")) input.checked = (r[group] || []).includes(input.value);
+  }
+  if (imported) byId("instructions").value = r.instructions || "";
+  show(false);
+}
+
+for (const [key, r] of Object.entries(catalog.presets)) {
+  const button = el("button", r.name);
+  button.value = key;
+  button.onclick = () => select(r);
+  byId("presets").append(button);
+}
+for (const g of groups) {
+  for (const [value,[name,detail]] of Object.entries(catalog[g])) {
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.value = value;
+    const label = document.createElement("label");
+    label.className = "item";
+    const desc = document.createElement("span");
+    desc.append(el("b",name),el("small",detail));
+    label.append(input,desc);
+    byId(g).append(label);
+  }
+}
+function download() {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([byId("json").textContent],{type:"application/json"}));
+  a.download = "recipe.json";
+  a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+}
+function report(error) {
+  byId("message").textContent = error.message;
+  byId("message").className = "error";
+}
+byId("save").onclick = download;
+byId("back").onclick = () => show(false);
+byId("load").onclick = () => byId("file").click();
+byId("file").onchange = async e => {
+  const file = e.target.files[0];
+  e.target.value = "";
+  if (!file) return;
+  try {
+    if (file.size > 131072) throw Error("Choose a recipe under 128 KB.");
+    select(JSON.parse(await file.text()),true);
+  } catch (e) { report(e); }
+};
+document.addEventListener("input", update);
+next.onclick = async () => {
+  if (!reviewing) return show(true);
+  if (offline) return download();
+  next.disabled = true;
+  try {
+    const response = await fetch(location.pathname, {method:"POST", headers:{"Content-Type":"application/json"}, body:byId("json").textContent});
+    if (!response.ok) throw Error(await response.text());
+    byId("title").textContent = preview ? "Preview sent" : "Setup started";
+    byId("explain").textContent = "Return to your terminal to see the result. You can close this tab.";
+    for (const key of ["next","back","how","load"]) byId(key).hidden = true;
+    byId("name").readOnly = true;
+  } catch (e) {
+    next.disabled = false;
+    report(e instanceof TypeError ? Error("Setup link expired. Run boxprep setup again.") : e);
+  }
+};
+select(catalog.presets.coding);
+</script>
+</body>
+</html>

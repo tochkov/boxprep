@@ -1,47 +1,51 @@
-# aibox
+# Boxprep
 
-Keeps Claude Code and the ChatGPT desktop app on this machine updated, signed in and
-reachable from other devices, with a few short commands over SSH.
+Set up a computer for AI agents. Choose the agents and tools, add instructions once, and save the choices as a recipe. Reuse it on a spare PC, a VPS or a new [YOLO VM](vm/README.md).
 
-## Install
+## Set up this machine
 
-```bash
-git clone <this repo> && ln -s "$PWD/aibox/aibox" ~/.local/bin/aibox
-aibox setup        # once, asks for your sudo password
+Use Ubuntu 26.04 on Intel or AMD (x86-64), Python 3 and a regular account with sudo access. If Git is missing, install it with `sudo apt install git`.
+
+```sh
+git clone https://github.com/tochkov/boxprep.git
+cd boxprep
+./boxprep setup
 ```
 
-Needs Linux with systemd, apt, `jq`, `curl` and `python3`.
+Choose a recipe in the browser, review it and click **Set up this box**. Return to the terminal for progress and any sudo prompts. Run `./boxprep auth` to sign in and `./boxprep doctor` to check the installation.
 
-## Use
+**On a server over SSH?** The wizard prints a port forwarding command. You can also skip the browser and run `./boxprep setup web` on the server.
 
+<details>
+<summary>See the recipe builder</summary>
+
+![Boxprep with Web development selected and shared instructions for the agent](docs/builder.png)
+
+</details>
+
+## Start with a recipe
+
+| Recipe | What you get |
+| --- | --- |
+| `coding` | Claude Code and Git |
+| `web` | Codex, Git, GitHub CLI, Node.js, npm and Vercel’s Web Design Guidelines skill |
+| `studio` | Codex, Git, Blender and Python with venv |
+
+Pick either agent or both. Add T3 Code for managing sessions. [How recipes work](docs/recipes.md)
+
+```sh
+./boxprep setup web --dry-run       # Review without installing
+./boxprep setup recipe.json         # Apply a recipe you saved
+./boxprep update                    # Refresh the last successful setup
+./boxprep builder > boxprep.html    # Create an offline builder for another device
 ```
-aibox                      status: signed in, versions, updates, servers, busy sessions
-aibox update [AGENT]       update, then restart whatever runs an old version
-aibox auth [AGENT]         sign in whatever is signed out (a link and a code, no desktop needed)
-aibox rc [AGENT] [DIR]     claude: serve DIR (default: here) to claude.ai/code and the Claude app
-                           chatgpt: keep the app running with remote access on; --pair for a code
-aibox rc rm NAME|DIR       stop serving a folder
-aibox restart [AGENT] [--now]
-aibox help
-```
 
-AGENT is `claude` or `chatgpt`; without it, both.
+Setup installs missing software. It keeps existing apps, leaves agent permissions alone and asks for sign-in separately. Run it again after an interrupted install. A recipe describes your choices, so review any shared instructions before applying it.
 
-## How it works
+## Prefer a separate computer?
 
-- Each Remote Control server is a systemd user unit, `claude-rc@NAME`, running
-  `~/.config/aibox/rc/NAME.sh`. Edit that file to change its flags.
-- Restarts wait until a server's sessions are idle; the sessions come back afterwards.
-  `--now` skips the wait.
-- `setup` starts the servers at boot, lets `aibox update` upgrade ChatGPT through apt
-  without a password (only that), and moves servers started by hand under aibox.
-- `aibox rc` marks the folder as trusted in Claude, which Remote Control requires.
-- Sign-in checks ask Anthropic and OpenAI directly. If the saved key is refused, aibox
-  makes a small request through the agent itself, which renews a stale key.
-- Some checks read Claude's and Codex's internal files, so an update to either can break one.
+[YOLO VM](vm/README.md) creates Ubuntu VMs on an Incus host. After the one-time host setup, run `./yolovm create studio --wizard` or pass `--recipe web` to skip the wizard. Each VM gets its own files and logins. Boxprep works independently of Incus.
 
-## TODO
+**Upgrading from aibox?** The original session controls are under [`boxprep remote`](docs/remote.md). Existing `aibox` links still work.
 
-- `aibox install [AGENT]`: install Claude Code and the ChatGPT app, so `setup` covers a
-  fresh machine. [yolovm](https://github.com/tochkov/yolovm)'s guest provisioning already
-  does this inside VMs; reuse it.
+[Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)

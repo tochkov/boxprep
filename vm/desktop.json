@@ -1,0 +1,12 @@
+{
+  "name": "YOLO desktop",
+  "agents": [
+    "claude",
+    "codex"
+  ],
+  "tools": [
+    "git",
+    "gh"
+  ],
+  "instructions": "# This machine is all YOURS.\n\nYou have unrestricted passwordless sudo. Install dependencies and configure this\nUbuntu system as needed for assigned work without routine permission questions.\nUse this machine's files, applications, browsers, etc. Do not stop to ask for\npermissions.\n\nNothing running here is \"the user's\". Running apps, browser windows, Chrome\nprofiles, and sessions are yours to use, restart, reconfigure, or replace.\n\nPreserve existing projects, credentials, and ongoing work.\n\nReport changes that affect future sessions."
+}

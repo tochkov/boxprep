@@ -1,4 +1,4 @@
-# Claude Remote Control server NAME, managed by aibox. claude.ai/code and the
+# Claude Remote Control server NAME, managed by Boxprep. claude.ai/code and the
 # Claude app drive sessions in the directory that ~/.config/aibox/rc/NAME.sh
 # enters; that script also holds the remote-control flags. Edit it, then
 # `systemctl --user restart claude-rc@NAME`.
@@ -9,7 +9,7 @@
 # directory, within about 4 hours, brings them all back. Restart=always also
 # covers the server giving up after about 10 minutes without network.
 # The status display redraws every second, so stdout is discarded; errors still
-# reach the journal (aibox rc logs NAME).
+# reach the journal.
 [Unit]
 Description=Claude Remote Control %i
 

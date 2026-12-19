@@ -1,0 +1,38 @@
+{
+  "description": "Internet access with private and local destinations blocked",
+  "ingress": [
+    {
+      "action": "allow",
+      "state": "enabled"
+    }
+  ],
+  "egress": [
+    {
+      "description": "Private IPv4 networks",
+      "action": "reject",
+      "state": "enabled",
+      "destination": "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+    },
+    {
+      "description": "Shared and link-local addresses",
+      "action": "reject",
+      "state": "enabled",
+      "destination": "100.64.0.0/10,169.254.0.0/16"
+    },
+    {
+      "description": "Special-purpose IPv4 addresses",
+      "action": "reject",
+      "state": "enabled",
+      "destination": "0.0.0.0/8,127.0.0.0/8,224.0.0.0/4,240.0.0.0/4"
+    },
+    {
+      "action": "reject",
+      "state": "enabled",
+      "destination": "::/0"
+    },
+    {
+      "action": "allow",
+      "state": "enabled"
+    }
+  ]
+}

@@ -1,0 +1,35 @@
+{
+  "agents": {
+    "claude": ["Claude Code", "Anthropic’s coding agent"],
+    "codex": ["Codex", "OpenAI’s coding agent"]
+  },
+  "tools": {
+    "git": ["Git", "Track changes"],
+    "gh": ["GitHub CLI", "Issues and pull requests"],
+    "node": ["Node.js + npm", "Run JavaScript projects"],
+    "t3": ["T3 Code", "Manage agent sessions"],
+    "python": ["Python + venv", "Isolated Python projects"],
+    "blender": ["Blender", "Model and render scenes"]
+  },
+  "skills": {
+    "web-design-guidelines": ["Web Design Guidelines", "Vercel’s interface review checklist"]
+  },
+  "presets": {
+    "coding": {
+      "name": "Coding basics",
+      "agents": ["claude"],
+      "tools": ["git"]
+    },
+    "web": {
+      "name": "Web development",
+      "agents": ["codex"],
+      "tools": ["git", "gh", "node"],
+      "skills": ["web-design-guidelines"]
+    },
+    "studio": {
+      "name": "3D studio",
+      "agents": ["codex"],
+      "tools": ["git", "blender", "python"]
+    }
+  }
+}
